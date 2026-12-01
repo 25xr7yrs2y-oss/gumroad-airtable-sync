@@ -1,0 +1,484 @@
+{
+  "name": "Gumroad to Airtable with Reconciliation",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "gumroad-airtable-replace-with-a-random-path",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000002",
+      "name": "Gumroad Ping",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "9b0c8734-188d-4927-9f47-000000000001"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const { body, query } = $input.first().json;\nreturn [{ json: { syncSource: 'ping', body, eventType: query?.event } }];"
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000003",
+      "name": "Prepare Ping",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        250,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 30
+            }
+          ]
+        }
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000004",
+      "name": "Reconcile Every 30 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        250
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const state = $getWorkflowStaticData('global');\nconst startedAt = Date.now();\nconst previous = Date.parse(state.gumroadReconciledAt);\nconst from = Number.isFinite(previous) ? Math.min(previous, startedAt) : startedAt;\nconst overlapDays = 2;\nconst after = new Date(from - overlapDays * 86400000).toISOString().slice(0, 10);\n\nreturn [{\n  json: {\n    page: { mode: 'incremental', startedAt, after, pageKey: null, recentKeys: [], pages: 0, rows: 0 }\n  }\n}];"
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000005",
+      "name": "Start Incremental Scan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        250,
+        250
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "15 3 * * 0"
+            }
+          ]
+        }
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000006",
+      "name": "Rescan History Weekly",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{\n  json: {\n    page: { mode: 'historical', startedAt: Date.now(), after: null, pageKey: null, recentKeys: [], pages: 0, rows: 0 }\n  }\n}];"
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000007",
+      "name": "Start Historical Scan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        250,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const { page } = $input.first().json;\nconst query = [];\nif (page.after) query.push('after=' + encodeURIComponent(page.after));\nif (page.pageKey) query.push('page_key=' + encodeURIComponent(page.pageKey));\n\nreturn [{ json: { page, query: query.length ? '?' + query.join('&') : '' } }];"
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000008",
+      "name": "Prepare Gumroad Page Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        275
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://api.gumroad.com/v2/sales' + $json.query }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 20000
+        }
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000009",
+      "name": "Read Gumroad Sales",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        750,
+        275
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* BEGIN SHARED SYNC CORE */\nfunction parseGumroadBody(body) {\n  if (body && typeof body === 'object' && !Array.isArray(body)) return body;\n  if (typeof body !== 'string') throw new Error('Expected a Gumroad sale object or webhook body.');\n\n  const value = body.trim();\n  if (value.startsWith('{')) {\n    try {\n      return JSON.parse(value);\n    } catch {\n      throw new Error('The Gumroad webhook body is invalid JSON.');\n    }\n  }\n  if (!value.includes('=')) throw new Error('The Gumroad webhook body must be JSON or form data.');\n\n  const params = Object.create(null);\n  const decode = (part) => decodeURIComponent(part.replace(/\\+/g, ' '));\n  try {\n    for (const pair of value.split('&')) {\n      if (!pair) continue;\n      const separator = pair.indexOf('=');\n      const key = decode(separator < 0 ? pair : pair.slice(0, separator));\n      const entry = decode(separator < 0 ? '' : pair.slice(separator + 1));\n      if (!key) continue;\n      if (Object.prototype.hasOwnProperty.call(params, key)) params[key] = [].concat(params[key], entry);\n      else params[key] = entry;\n    }\n  } catch {\n    throw new Error('The Gumroad webhook body is invalid form data.');\n  }\n  return params;\n}\n\nfunction firstValue(...values) {\n  return values.find((value) => value != null && value !== '');\n}\n\nfunction nonemptyText(value) {\n  if (typeof value === 'string') return value.trim() || undefined;\n  if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value);\n  return undefined;\n}\n\nfunction gumroadBoolean(value) {\n  const string = typeof value === 'string' ? value.trim() : '';\n  if (value === true || value === 1 || /^(true|1)$/i.test(string)) return true;\n  if (value === false || value === 0 || /^(false|0)$/i.test(string)) return false;\n  return undefined;\n}\n\nfunction canonicalJSON(value) {\n  return JSON.stringify(value, (_key, item) => {\n    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;\n    return Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]]));\n  });\n}\n\nfunction structuredText(sale, ...names) {\n  for (const name of names) {\n    const value = sale[name];\n    if (value != null && value !== '') {\n      if (typeof value !== 'string') return canonicalJSON(value);\n      try {\n        return canonicalJSON(JSON.parse(value));\n      } catch {\n        return value;\n      }\n    }\n\n    // Some form parsers leave bracket notation in field names.\n    const nested = Object.create(null);\n    for (const key of Object.keys(sale)) {\n      if (!key.startsWith(`${name}[`)) continue;\n      const brackets = key.slice(name.length);\n      if (!/^(?:\\[[^\\[\\]]*\\])+$/.test(brackets)) continue;\n      const path = Array.from(brackets.matchAll(/\\[([^\\[\\]]*)\\]/g), (match) => match[1]);\n      const list = path[path.length - 1] === '';\n      if (list) path.pop();\n      if (path.length === 0) return canonicalJSON([].concat(sale[key]));\n      if (path.includes('')) continue;\n\n      const leaf = path.pop();\n      let parent = nested;\n      for (const part of path) {\n        if (!parent[part] || Object.getPrototypeOf(parent[part]) !== null) {\n          parent[part] = Object.create(null);\n        }\n        parent = parent[part];\n      }\n      parent[leaf] = list ? [].concat(sale[key]) : sale[key];\n    }\n    if (Object.keys(nested).length > 0) return canonicalJSON(nested);\n  }\n  return undefined;\n}\n\nfunction normalizeSale(payload, { source = 'ping', eventType } = {}) {\n  const body = parseGumroadBody(payload);\n  const event = source === 'api' ? 'sale' : (\n    firstValue(eventType, body.resource_name, body.event_type, body.event) ?? 'sale'\n  ).toString().trim().toLowerCase().replace(/-/g, '_');\n  const nestedSale = body.sale;\n  const sale = source === 'ping' && nestedSale && typeof nestedSale === 'object' && !Array.isArray(nestedSale)\n    ? { ...body, ...nestedSale, sale_id: firstValue(body.sale_id, nestedSale.sale_id, nestedSale.id) }\n    : body;\n  const saleEvents = ['sale', 'purchase'];\n  const refundEvents = ['refund', 'refunded', 'full_refund'];\n  const partialEvents = ['partial_refund', 'partially_refunded'];\n  const disputeEvents = ['dispute', 'disputed'];\n  const winEvents = ['dispute_won'];\n  const chargebackEvents = ['chargeback', 'charged_back'];\n  const isSale = saleEvents.includes(event);\n  const isRefund = refundEvents.includes(event);\n  const isPartial = partialEvents.includes(event);\n  const isDispute = disputeEvents.includes(event);\n  const isWin = winEvents.includes(event);\n  const isChargeback = chargebackEvents.includes(event);\n  if (!(isSale || isRefund || isPartial || isDispute || isWin || isChargeback)) return null;\n\n  // On state events, id can identify the event instead of the underlying sale.\n  const saleId = nonemptyText(sale.sale_id) ?? (isSale ? nonemptyText(sale.id) : undefined);\n  if (!saleId) throw new Error('Gumroad payload is missing a sale identifier.');\n  const fields = { 'Sale ID': saleId };\n\n  const email = nonemptyText(firstValue(sale.email, sale.purchase_email, sale.buyer_email));\n  const productId = nonemptyText(sale.product_id);\n  const currency = nonemptyText(sale.currency);\n  if (email) fields['Buyer Email'] = email;\n  if (productId) fields['Product ID'] = productId;\n  if (currency) {\n    if (!/^[a-z]{3}$/i.test(currency)) throw new Error('Gumroad sale has an invalid currency code.');\n    fields.Currency = currency.toUpperCase();\n  }\n\n  // A generic event timestamp or amount can belong to the refund or dispute.\n  const timestamp = firstValue(sale.sale_timestamp, isSale ? firstValue(sale.created_at, sale.timestamp) : undefined);\n  if (timestamp !== undefined) {\n    const date = typeof timestamp === 'string' ? timestamp.trim()\n      .replace(/ UTC$/i, 'Z').replace(' ', 'T').replace(/ (?=[+-]\\d{2})/, '') : '';\n    if (!/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2})$/i.test(date) ||\n        !Number.isFinite(Date.parse(date))) throw new Error('Gumroad sale timestamp must include a time zone.');\n    fields['Sale Time'] = new Date(date).toISOString();\n  }\n\n  const cents = firstValue(sale.sale_price, isSale ? firstValue(sale.price, sale.price_cents, sale.amount_cents) : undefined);\n  if (cents !== undefined) {\n    const integer = typeof cents === 'string' && /^\\d+$/.test(cents.trim()) ? Number(cents) : cents;\n    if (!Number.isSafeInteger(integer) || integer < 0) throw new Error('Gumroad sale price must be an integer in cents.');\n    fields.Amount = integer / 100;\n  }\n\n  const variants = structuredText(sale, 'variants', 'variants_and_quantity', 'variant');\n  const customFields = structuredText(sale, 'custom_fields');\n  if (variants !== undefined) fields.Variants = variants;\n  if (customFields !== undefined) fields['Custom Fields'] = customFields;\n\n  const refunded = gumroadBoolean(sale.refunded);\n  const partial = isPartial || gumroadBoolean(sale.partially_refunded) === true;\n  if (refunded === true || (isRefund && refunded === undefined && !partial)) fields.Refunded = true;\n  if (partial) fields['Partially Refunded'] = true;\n  if (isDispute || gumroadBoolean(sale.disputed)) fields.Disputed = true;\n  if (isWin || gumroadBoolean(sale.dispute_won)) fields['Dispute Won'] = true;\n  if (isChargeback || [sale.chargedback, sale.chargebacked, sale.charged_back].some((flag) => gumroadBoolean(flag))) {\n    fields['Charged Back'] = true;\n  }\n\n  return fields;\n}\n\nfunction deduplicateSaleRecords(records) {\n  const bySaleId = new Map();\n  for (const { fields } of records) {\n    const saleId = fields['Sale ID'];\n    bySaleId.set(saleId, { ...bySaleId.get(saleId), ...fields });\n  }\n  return [...bySaleId.values()].map((fields) => ({ fields }));\n}\n/* END SHARED SYNC CORE */\n\nconst response = $input.first().json;\nconst incomingRecords = [];\nfunction addSale(rawSale, options) {\n  const fields = normalizeSale(rawSale, options);\n  if (fields) incomingRecords.push({ fields });\n}\n\nlet page = null;\nif (response.syncSource === 'ping') {\n  addSale(response.body, { source: 'ping', eventType: response.eventType });\n} else {\n  if (response.success !== true || !Array.isArray(response.sales)) {\n    throw new Error('Gumroad did not return a successful sales page.');\n  }\n  const request = $('Prepare Gumroad Page Request').itemMatching(0).json.page;\n  for (const sale of response.sales) addSale(sale, { source: 'api' });\n\n  let nextPageKey = response.next_page_key;\n  if (!nextPageKey && response.next_page_url) {\n    const match = /[?&]page_key=([^&#]+)/.exec(response.next_page_url);\n    if (!match) throw new Error('The Gumroad next page URL has no page_key.');\n    nextPageKey = decodeURIComponent(match[1].replace(/\\+/g, ' '));\n  }\n  if (nextPageKey && (typeof nextPageKey !== 'string' || request.recentKeys.includes(nextPageKey))) {\n    throw new Error('Gumroad returned an invalid or repeated page_key.');\n  }\n  if (nextPageKey && request.pages + 1 >= 10000) {\n    throw new Error('The Gumroad scan reached the page limit before it could finish.');\n  }\n  page = {\n    ...request,\n    nextPageKey: nextPageKey || null,\n    recentKeys: nextPageKey ? [...request.recentKeys.slice(-31), nextPageKey] : [],\n    pages: request.pages + 1\n  };\n}\n\nconst records = deduplicateSaleRecords(incomingRecords);\nif (page) page.rows += records.length;\nconst batches = [];\nfor (let offset = 0; offset < records.length; offset += 10) {\n  batches.push(records.slice(offset, offset + 10));\n}\nif (!batches.length) batches.push([]);\n\nreturn batches.map((batch) => ({\n  json: { page, records: batch, rowCount: records.length },\n  pairedItem: { item: 0 }\n}));"
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000010",
+      "name": "Normalize and Batch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "9b0c8734-188d-4927-9f47-000000000011",
+              "leftValue": "={{ $json.records.length > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000012",
+      "name": "Has Airtable Records",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1250,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const baseId = 'REPLACE_WITH_AIRTABLE_BASE_ID';\nconst tableId = 'REPLACE_WITH_AIRTABLE_TABLE_ID';\nif (!/^app[A-Za-z0-9]{14}$/.test(baseId) || !/^tbl[A-Za-z0-9]{14}$/.test(tableId)) {\n  throw new Error('Set the Airtable base ID and table ID in Airtable Settings.');\n}\n\nreturn { json: { ...$json, baseId, tableId } };"
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000013",
+      "name": "Airtable Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1500,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ 'https://api.airtable.com/v0/' + $json.baseId + '/' + $json.tableId }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { performUpsert: { fieldsToMergeOn: ['Sale ID'] }, records: $json.records } }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 350
+            }
+          },
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 20000
+        }
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000014",
+      "name": "Upsert Airtable Sales",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1750,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const source = $('Normalize and Batch');\nconst { page, rowCount } = source.itemMatching(0).json;\nif (rowCount > 0) {\n  for (const [index, item] of $input.all().entries()) {\n    const sent = source.itemMatching(index).json.records;\n    const returned = item.json.records;\n    if (!Array.isArray(returned) || returned.length !== sent.length) {\n      throw new Error('Airtable did not confirm every record in a batch.');\n    }\n  }\n}\nconst hasMore = Boolean(page?.nextPageKey);\n\nreturn [{\n  json: {\n    hasMore,\n    page: hasMore ? { ...page, pageKey: page.nextPageKey } : page,\n    rowCount\n  },\n  pairedItem: { item: 0 }\n}];"
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000015",
+      "name": "Advance Page Cursor",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2000,
+        150
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "9b0c8734-188d-4927-9f47-000000000016",
+              "leftValue": "={{ $json.hasMore }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000017",
+      "name": "Has Next Gumroad Page",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2250,
+        150
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const { page, rowCount } = $input.first().json;\nif (!page) {\n  return [{ json: { source: 'ping', rowsUpserted: rowCount } }];\n}\nif (page.mode === 'incremental') {\n  const state = $getWorkflowStaticData('global');\n  const previous = Date.parse(state.gumroadReconciledAt);\n  if (!Number.isFinite(previous) || previous < page.startedAt) {\n    state.gumroadReconciledAt = new Date(page.startedAt).toISOString();\n  }\n}\n\nreturn [{ json: { source: page.mode, pagesFetched: page.pages, rowsUpserted: page.rows } }];"
+      },
+      "id": "9b0c8734-188d-4927-9f47-000000000018",
+      "name": "Finish Successful Run",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2500,
+        250
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Gumroad Ping": {
+      "main": [
+        [
+          {
+            "node": "Prepare Ping",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Ping": {
+      "main": [
+        [
+          {
+            "node": "Normalize and Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reconcile Every 30 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Start Incremental Scan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start Incremental Scan": {
+      "main": [
+        [
+          {
+            "node": "Prepare Gumroad Page Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rescan History Weekly": {
+      "main": [
+        [
+          {
+            "node": "Start Historical Scan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start Historical Scan": {
+      "main": [
+        [
+          {
+            "node": "Prepare Gumroad Page Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Gumroad Page Request": {
+      "main": [
+        [
+          {
+            "node": "Read Gumroad Sales",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Gumroad Sales": {
+      "main": [
+        [
+          {
+            "node": "Normalize and Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize and Batch": {
+      "main": [
+        [
+          {
+            "node": "Has Airtable Records",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Airtable Records": {
+      "main": [
+        [
+          {
+            "node": "Airtable Settings",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Advance Page Cursor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Airtable Settings": {
+      "main": [
+        [
+          {
+            "node": "Upsert Airtable Sales",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Airtable Sales": {
+      "main": [
+        [
+          {
+            "node": "Advance Page Cursor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Advance Page Cursor": {
+      "main": [
+        [
+          {
+            "node": "Has Next Gumroad Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Next Gumroad Page": {
+      "main": [
+        [
+          {
+            "node": "Prepare Gumroad Page Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Finish Successful Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false
+  },
+  "tags": []
+}
